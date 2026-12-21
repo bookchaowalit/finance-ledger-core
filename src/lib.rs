@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
+pub mod accounting;
 pub mod command;
 pub mod shadow;
 

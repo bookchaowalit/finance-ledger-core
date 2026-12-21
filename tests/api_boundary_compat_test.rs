@@ -50,6 +50,7 @@ fn public_api() -> BTreeSet<String> {
         ("src/lib.rs", "book_finance_core"),
         ("src/shadow.rs", "book_finance_core::shadow"),
         ("src/command.rs", "book_finance_core::command"),
+        ("src/accounting.rs", "book_finance_core::accounting"),
     ] {
         let source = fs::read_to_string(Path::new(ROOT).join(file)).expect("kernel source");
         let mut impl_type: Option<String> = None;

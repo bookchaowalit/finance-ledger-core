@@ -81,6 +81,15 @@ against `fixtures/gates/finance-api-boundary.json`.
 - typed `finance.v1` summary parsing with fail-closed contract drift checks;
 - pinned minor-unit scale per currency (`tests/currency_scale_test.rs`).
 - a feature-gated, non-money-moving reconciliation preview command.
+- accounting core (`accounting` module, pure): a chart of accounts with the
+  five account types and one retained-earnings account (`thai_sme_default()`
+  gives a 22-account chart for a Thai service SME); a dated single-currency
+  journal that refuses unknown accounts, other currencies, duplicate ids and
+  posts into a closed period; trial balance (always balanced); income
+  statement for a date range (closing entries excluded); balance sheet with
+  unclosed income as current earnings (assets = liabilities + equity); and
+  period close into retained earnings that locks the period
+  (`tests/accounting_test.rs`, a month of a small business end to end).
 
 ## Verification
 

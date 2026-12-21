@@ -213,14 +213,16 @@
     "build_dependencies": [],
     "lockfile_packages": [
       "itoa",
+      "memchr",
       "proc-macro2",
       "quote",
-      "ryu",
       "serde",
+      "serde_core",
       "serde_derive",
       "serde_json",
       "syn",
-      "unicode-ident"
+      "unicode-ident",
+      "zmij"
     ],
     "forbidden_std_modules": ["net", "fs", "path", "env", "process", "os", "io", "thread", "time"],
     "forbidden_crates": [

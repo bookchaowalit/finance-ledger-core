@@ -10,7 +10,12 @@ What this repository is and how it is laid out: [README.md](README.md).
 ## Commands
 
 <!-- commands: platform-ci-workflows scripts/repo_standard.py -->
-There is nothing to build: CI (`.github/workflows/`) runs the checks.
+The repository's own CI jobs run:
+
+```bash
+bash scripts/check.sh
+cargo test --locked
+```
 
 The file layout, script names and formatters follow the shared
 [repository standard](https://github.com/bookchaowalit/platform-ci-workflows/blob/main/standard/README.md).

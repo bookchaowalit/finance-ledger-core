@@ -46,4 +46,4 @@ jobs:
       - run: cargo test --locked
 
   security:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@5c296707d9640b8610bf9c3bb8b0068132bdc4ef # v1.8.2
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@493a7f5c322219e61245cf17f1fa34de2c35a22b # v1.6.6

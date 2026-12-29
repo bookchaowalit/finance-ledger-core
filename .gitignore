@@ -1,2 +1,7 @@
 /target/
 .DS_Store
+
+# environment files
+.env
+.env.*
+!.env.example

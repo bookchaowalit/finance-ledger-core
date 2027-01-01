@@ -20,9 +20,9 @@ The same plan, section "Third migration slice", adds the detail:
 | Gate item | Design | Evidence to pass |
 |---|---|---|
 | Command-scoped auth | [Section 1](#1-command-scoped-auth) | A1-A6 |
-| Durable idempotency | [Section 2](#2-durable-idempotency) | I1-I7 |
-| Audit | [Section 3](#3-audit) | U1-U5 |
-| Rollback | [Section 4](#4-rollback) | R1-R5 |
+| Durable idempotency | [Section 2](#2-durable-idempotency) | I1-I8 |
+| Audit | [Section 3](#3-audit) | U1-U6 |
+| Rollback | [Section 4](#4-rollback) | R1-R6 |
 | Owner approval | [Section 5](#5-owner-approval) | O1-O2 |
 
 ## What exists today
@@ -54,10 +54,14 @@ The adapter handles each request in this order. Every step fails closed:
 1. The command enable switch is on (it defaults to off).
 2. Request size is within the limit, checked before parsing.
 3. Caller is authenticated, then authorized for this one command.
-4. Kernel parses the envelope and the summary.
-5. One store transaction: claim the idempotency key, compute the preview, save
-   the response, append the audit event, commit.
-6. Response is returned only after the commit.
+4. The idempotency key is validated and looked up. If a record exists, the
+   request follows the replay rules in section 2 and skips step 5.
+5. Kernel parses the envelope and the summary with the current rules. Then one
+   store transaction: claim the key, compute the preview, save the response,
+   append the audit event, commit. If another request claimed the key first,
+   go back to step 4.
+6. The audit event is also in the audit journal (section 3). Only then is the
+   response returned.
 
 Authorization runs before the idempotency lookup, so a caller whose grant was
 revoked cannot read a stored response by replaying its key.
@@ -111,6 +115,13 @@ One record per claimed key, in a store that all workers share:
   `FinanceV1Summary` field, with amounts as currency plus minor units and lists
   in received order. This matches the equality `CommandExecutor` uses today:
   `1000` and `1000.00` THB are the same request, and reordered groups are not.
+- **A record is compared under its own rules.** `fingerprint_version` names the
+  validation rules and the encoding together. For an existing record, the
+  adapter validates the request and computes the fingerprint with that version,
+  not the current one, so a stricter new kernel cannot reject a valid replay.
+  Each version stays available until every unexpired record that names it has
+  expired. If the version is unknown, for example after a revert, the request
+  is refused and never run as new.
 - **Same key, same fingerprint:** return the stored response. Do not compute it
   again, even after a kernel upgrade.
 - **Same key, different fingerprint:** `IdempotencyConflict`. The stored
@@ -138,6 +149,7 @@ Evidence required:
 | I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds |
 | I6 | Store unavailable | refused; no response without a record |
 | I7 | Expired key reused; record compared after HMAC rotation | expired key refused; unexpired replay still works |
+| I8 | Key claimed under rules version N; then version N+1, which rejects that input, is deployed and the same request is sent | stored response returned, same bytes; changed input still conflicts; a new key with that input is rejected |
 
 ## 3. Audit
 
@@ -172,8 +184,19 @@ Writing rules:
 - `previewed`, `replayed` and `conflict` events commit in the same transaction
   as the idempotency step. If the event cannot be written, no preview is
   returned.
-- Other outcomes are appended separately. If that write fails, the request is
-  still refused and an alert is raised.
+- **Audit journal.** Every event is also written to a durable, append-only
+  journal that does not share storage or backups with the main store. The
+  journal numbers its entries without gaps, so a missing entry is visible. A
+  preview is returned only after the journal confirms the write.
+- If the main store is down, the request is refused and its event is kept in the
+  journal. When the store returns, journal events are imported. `event_id` is
+  unique in both places, so a repeated import adds nothing.
+- If the journal is down, no preview is returned. Events already committed to
+  the store are copied to the journal when it returns, and a retry then replays
+  the stored response. Refusal events go to the store.
+- If both are down, the adapter stops accepting requests and raises an alert.
+  A request already in progress gets no preview. Its event may be lost, so the
+  outage is recorded as a known audit gap.
 - The adapter's store role may insert audit events but not update or delete
   them. Retention deletion uses a separate role.
 - `principal_id` is personal data: it needs a retention period, a named person
@@ -185,17 +208,19 @@ Evidence required:
 |---|---|---|
 | U1 | One request per outcome | exactly one event each, with the right `reason_code` |
 | U2 | Marker values in the token, key, amounts, `period`, invoice status and an unknown field name, on success and failure paths | no marker in audit, logs, traces or error reports |
-| U3 | Audit write fails during a preview | no preview returned; no idempotency record left |
+| U3 | Audit write to the main store fails during a preview | no preview returned; no idempotency record left |
 | U4 | Adapter role tries to update and delete an event | the store refuses both |
 | U5 | Rebuild one request's history from `request_id` | caller, command, outcome and versions are all known |
+| U6 | Main store down while requests are denied and rejected, adapter restarted, store restored, import run twice; then repeat with the journal down, and with both down | one event per handled request and no duplicates; no preview without a journal event; with both down, new requests are not accepted and the gap is recorded |
 
 ## 4. Rollback
 
 While the command is preview-only, rollback never repairs finance data, because
 none was changed. Steps, in order:
 
-1. **Stop.** Turn the enable switch off. This works without a deploy and refuses commands before authentication. `finance.v1` reads are
-   separate and keep working.
+1. **Stop.** Turn the enable switch off. This works without a deploy and refuses
+   commands before authentication. `finance.v1` reads are separate and keep
+   working.
 2. **Revoke.** Remove the command grants, and the signing or HMAC key if one
    leaked.
 3. **Revert.** Deploy the previous adapter version. Store changes are
@@ -206,24 +231,38 @@ none was changed. Steps, in order:
    Record the time, the person and the versions.
 
 A restored backup can miss the newest idempotency records, so an old key could
-run again. That is harmless for a preview. After any restore, commands stay off
-until the lost time range is known and recorded.
+run again. Recording the lost time range does not prevent that. After any
+restore, commands stay off until this is done:
+
+1. Import the missing audit events from the journal.
+2. For every claimed key in those events that has no record, create a tombstone
+   from `tenant_id`, `principal_id`, `command` and `key_hash`. The response
+   cannot be rebuilt, so that key is refused and the caller must use a new one.
+3. Expire restored records whose `expires_at` has passed, keeping their
+   tombstones.
+4. Check that every claimed key in the journal since the backup has a record or
+   a tombstone. If the journal is incomplete, commands stay off.
+
+This works because a preview is returned only after its event is in the journal:
+a caller never holds a result whose key is missing there. The journal must be
+kept longer than the oldest backup that may be restored.
 
 Evidence required:
 
 | ID | Drill, run in a non-production environment | Expected result |
 |---|---|---|
 | R1 | Enable switch turned off under load | all new commands refused within the agreed time; reads unaffected |
-| R2 | Previous version deployed on the current schema | starts; replays of existing keys still work |
-| R3 | Store restored from backup | measured recovery time and lost range; commands off until signed |
-| R4 | Finance data compared before and after R1-R3 | identical |
+| R2 | Previous version deployed on the current schema | starts; replays under rules it knows still work; records with newer rules are refused, not run again |
+| R3 | Store restored from backup | measured recovery time and lost range; every claimed key since the backup has a record or a tombstone before commands are enabled; with one journal event removed, they stay off |
+| R4 | Finance data compared before and after R1-R3 and R6 | identical |
 | R5 | Someone other than the author follows the written runbook | completed, with dated output attached |
+| R6 | After R3, replay a key claimed after the backup, and one that had already expired | both refused; kernel not called; no new preview |
 
 ## 5. Owner approval
 
 | ID | Evidence |
 |---|---|
-| O1 | A dated decision record, signed by the accountable owner, that links the passing result of every item A1-R5 for one named adapter version and one command id |
+| O1 | A dated decision record, signed by the accountable owner, that links the passing result of every item A1-R6 for one named adapter version and one command id |
 | O2 | The decisions below, recorded with their values |
 
 Decisions only the owner can make. None has been made:
@@ -233,7 +272,8 @@ Decisions only the owner can make. None has been made:
 2. Who may hold the grant for `finance.reconciliation.preview`.
 3. Longest acceptable time for a grant revocation and for the enable switch to
    take effect.
-4. Retention for stored responses, key tombstones and audit events, including
+4. Retention for stored responses, key tombstones, audit events and the
+   journal, including
    how they answer a personal data deletion request.
 5. Who is on call, who reads the audit, and who reports an incident.
 

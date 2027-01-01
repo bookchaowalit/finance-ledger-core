@@ -54,10 +54,12 @@ The adapter handles each request in this order. Every step fails closed:
 1. The command enable switch is on (it defaults to off).
 2. Request size is within the limit, checked before parsing.
 3. Caller is authenticated, then authorized for this one command.
-4. The idempotency key is validated and looked up. If a record exists, the
-   request follows the replay rules in section 2 and skips step 5.
-5. Kernel parses the envelope and the summary with the current rules. Then one
-   store transaction: claim the key, compute the preview, save the response,
+4. The idempotency key is hashed as received and looked up, before any format
+   check. If a record exists, the request follows the replay rules in section 2
+   and skips step 5.
+5. Kernel parses the envelope, key and summary with the current rules. A claim
+   entry is written to the audit journal (section 3). Then one store
+   transaction: claim the key, compute the preview, save the response,
    append the audit event, commit. If another request claimed the key first,
    go back to step 4.
 6. The audit event is also in the audit journal (section 3). Only then is the
@@ -106,7 +108,7 @@ One record per claimed key, in a store that all workers share:
 | Field | Rule |
 |---|---|
 | `tenant_id`, `principal_id`, `command`, `key_hash` | unique together, enforced by the store and not by a read-then-write check |
-| `key_hash` | SHA-256 of the key after `IdempotencyKey::new` accepts it; the raw key is not stored |
+| `key_hash` | SHA-256 of the key bytes as received; `IdempotencyKey::new` must accept a new key before it is claimed; the raw key is not stored |
 | `fingerprint`, `fingerprint_version`, `hmac_key_id` | HMAC-SHA-256 of the validated request; keyed because finance totals are guessable from a plain hash |
 | `response` | the exact preview JSON that was returned |
 | `created_at`, `expires_at` | time set by the store |
@@ -116,7 +118,7 @@ One record per claimed key, in a store that all workers share:
   in received order. This matches the equality `CommandExecutor` uses today:
   `1000` and `1000.00` THB are the same request, and reordered groups are not.
 - **A record is compared under its own rules.** `fingerprint_version` names the
-  validation rules and the encoding together. For an existing record, the
+  validation rules (key format included) and the encoding together. For an existing record, the
   adapter validates the request and computes the fingerprint with that version,
   not the current one, so a stricter new kernel cannot reject a valid replay.
   Each version stays available until every unexpired record that names it has
@@ -149,7 +151,7 @@ Evidence required:
 | I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds |
 | I6 | Store unavailable | refused; no response without a record |
 | I7 | Expired key reused; record compared after HMAC rotation | expired key refused; unexpired replay still works |
-| I8 | Key claimed under rules version N; then version N+1, which rejects that input, is deployed and the same request is sent | stored response returned, same bytes; changed input still conflicts; a new key with that input is rejected |
+| I8 | Key claimed under rules version N; then version N+1, which rejects that input, is deployed and the same request is sent; repeated with an N+1 that rejects only the key format | stored response returned, same bytes; changed input still conflicts; a new claim with that input or key format is rejected |
 
 ## 3. Audit
 
@@ -163,7 +165,7 @@ a field not listed here is not written.
 | `command` | the known command id, otherwise `unsupported` |
 | `outcome` | `previewed`, `replayed`, `conflict`, `rejected`, `denied`, `disabled` or `error` |
 | `reason_code` | fixed code, for example one per `CommandError` variant |
-| `key_hash` | same value as section 2, when the key was valid |
+| `key_hash` | same value as section 2, when a key was present |
 | `adapter_version`, `kernel_version` | released versions |
 | `write_effects`, `ledger_mutation` | copied from the preview |
 
@@ -188,10 +190,20 @@ Writing rules:
   journal that does not share storage or backups with the main store. The
   journal numbers its entries without gaps, so a missing entry is visible. A
   preview is returned only after the journal confirms the write.
+- **Claim entry.** Before the store transaction commits a claim, the journal
+  confirms an entry with `tenant_id`, `principal_id`, `command`, `key_hash` and
+  time. So no claim exists in the store without a journal entry. An entry whose
+  transaction then failed is harmless: in normal running the store decides, and
+  the retry proceeds.
+- **Journal high-water mark.** The latest confirmed sequence number is stored
+  apart from both the journal and the main store, and it is updated before the
+  store commits a claim and before a preview is returned. It shows when the end
+  of the journal is missing, which gap-free numbers alone cannot. If it cannot
+  be updated, the journal counts as down.
 - If the main store is down, the request is refused and its event is kept in the
   journal. When the store returns, journal events are imported. `event_id` is
   unique in both places, so a repeated import adds nothing.
-- If the journal is down, no preview is returned. Events already committed to
+- If the journal is down, no key is claimed and no preview is returned. Events already committed to
   the store are copied to the journal when it returns, and a retry then replays
   the stored response. Refusal events go to the store.
 - If both are down, the adapter stops accepting requests and raises an alert.
@@ -235,16 +247,18 @@ run again. Recording the lost time range does not prevent that. After any
 restore, commands stay off until this is done:
 
 1. Import the missing audit events from the journal.
-2. For every claimed key in those events that has no record, create a tombstone
+2. For every claim entry that has no record, create a tombstone
    from `tenant_id`, `principal_id`, `command` and `key_hash`. The response
    cannot be rebuilt, so that key is refused and the caller must use a new one.
 3. Expire restored records whose `expires_at` has passed, keeping their
    tombstones.
-4. Check that every claimed key in the journal since the backup has a record or
-   a tombstone. If the journal is incomplete, commands stay off.
+4. Check that the journal has no gap since the backup and reaches the
+   high-water mark, and that every claim entry has a record or a tombstone. If
+   any check fails, or the mark is missing, commands stay off.
 
-This works because a preview is returned only after its event is in the journal:
-a caller never holds a result whose key is missing there. The journal must be
+This works because a claim is committed only after its journal entry and the
+high-water mark are confirmed. A claim that never returned a result may also
+become a tombstone; refusing it is the safe side. The journal must be
 kept longer than the oldest backup that may be restored.
 
 Evidence required:
@@ -253,10 +267,10 @@ Evidence required:
 |---|---|---|
 | R1 | Enable switch turned off under load | all new commands refused within the agreed time; reads unaffected |
 | R2 | Previous version deployed on the current schema | starts; replays under rules it knows still work; records with newer rules are refused, not run again |
-| R3 | Store restored from backup | measured recovery time and lost range; every claimed key since the backup has a record or a tombstone before commands are enabled; with one journal event removed, they stay off |
+| R3 | Store restored from backup | measured recovery time and lost range; every claimed key since the backup has a record or a tombstone before commands are enabled; they stay off in each of these cases: a middle journal entry removed, the last entry removed, the mark missing |
 | R4 | Finance data compared before and after R1-R3 and R6 | identical |
 | R5 | Someone other than the author follows the written runbook | completed, with dated output attached |
-| R6 | After R3, replay a key claimed after the backup, and one that had already expired | both refused; kernel not called; no new preview |
+| R6 | After R3, replay a key claimed after the backup, one that had already expired, and one whose claim was committed just before the store was lost and never returned a result | all refused; kernel not called; no new preview |
 
 ## 5. Owner approval
 

@@ -208,7 +208,9 @@ Writing rules:
   journal are both up and after journal events have been imported. A claim entry
   whose `event_id` has no event gets one built from the entry, with outcome
   `error`, reason code `interrupted`, and empty `write_effects` and
-  `ledger_mutation`. A process killed before
+  `ledger_mutation`. The job also copies to the journal every store event that is
+  missing there, unchanged and with the same `event_id`, for example after a
+  process stopped between the commit and the copy. A process killed before
   it wrote any claim entry or event returned nothing and claimed no key, but its
   attempt has no event: this is a known audit gap.
 - **Journal high-water mark.** The latest confirmed sequence number is stored
@@ -216,8 +218,8 @@ Writing rules:
   store commits a claim and before a preview is returned. It shows when the end
   of the journal is missing, which gap-free numbers alone cannot. If it cannot
   be updated, the journal counts as down.
-- If the main store is down, the request is refused and its event is kept in the
-  journal. When the store returns, journal events are imported. `event_id` is
+- If the main store is down, the request is refused, and the event of a request
+  with no claim entry is kept in the journal. When the store returns, journal events are imported. `event_id` is
   unique in both places, so a repeated import adds nothing.
 - If the journal is down, no key is claimed and no preview is returned. Events already committed to
   the store are copied to the journal when it returns, and a retry then replays
@@ -283,6 +285,10 @@ older than that backup. So a claim entry is removed only when both are true: no
 backup that started before the entry's time plus the claim time limit may still
 be restored, and the event for its `event_id` is confirmed in both the store and
 the journal. Age alone never removes it, for example after a long store outage.
+No journal entry of any kind is removed if it was written later than one claim
+time limit before the start of the oldest backup that may be restored, because
+the gap check reads that whole range. This holds whatever the audit retention
+period is.
 
 Evidence required:
 

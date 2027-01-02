@@ -148,7 +148,7 @@ Evidence required:
 | I2 | Same key and input sent in parallel to at least two workers | one record; all responses equal |
 | I3 | Same key, one amount changed | `IdempotencyConflict`; first record unchanged |
 | I4 | Same key from another principal and another tenant | independent records; nothing leaks |
-| I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds; after the claim time limit the killed attempt has one `error` event with its `request_id` |
+| I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds; after the claim time limit the killed attempt has one `error` event with its `request_id`. A request stalled past the limit while the recovery job runs ends with one outcome, the same in store and journal; journal retention keeps a claim entry that has no event, even with no backup left that needs it |
 | I6 | Store unavailable | refused; no response without a record |
 | I7 | Expired key reused; record compared after HMAC rotation | expired key refused; unexpired replay still works |
 | I8 | Key claimed under rules version N; then version N+1, which rejects that input, is deployed and the same request is sent; repeated with an N+1 that rejects only the key format | stored response returned, same bytes; changed input still conflicts; a new claim with that input or key format is rejected |
@@ -199,11 +199,16 @@ Writing rules:
 - **Claim time limit.** The store refuses to commit a claim later than a fixed
   limit after the time in its claim entry.
 - **Interrupted attempts.** The one event of an attempt that wrote a claim entry
-  uses that entry's `event_id`, whatever the outcome. Once the limit has passed,
-  and while the store and the journal are both up, a claim entry whose
-  `event_id` is in neither gets an event built from the entry, with outcome
-  `error` and reason code `interrupted`. It is written to both, and
-  `write_effects` and `ledger_mutation` are left empty. A process killed before
+  uses that entry's `event_id`, whatever the outcome. The store alone decides
+  which outcome that is: the request and the recovery job each insert the event
+  in a store transaction, the first insert wins, and the journal gets a copy of
+  the winner. A request that loses returns no preview. Such an attempt never
+  writes its event to the journal first, even when the store is down.
+- **Recovery job.** It runs once the limit has passed, while the store and the
+  journal are both up and after journal events have been imported. A claim entry
+  whose `event_id` has no event gets one built from the entry, with outcome
+  `error`, reason code `interrupted`, and empty `write_effects` and
+  `ledger_mutation`. A process killed before
   it wrote any claim entry or event returned nothing and claimed no key, but its
   attempt has no event: this is a known audit gap.
 - **Journal high-water mark.** The latest confirmed sequence number is stored
@@ -274,8 +279,10 @@ become a tombstone; refusing it is the safe side.
 
 **Journal retention** is counted from the backups, not from the age of the
 entry alone. A claim can commit after a backup starts even though its entry is
-older than that backup. So an entry is kept while any backup that started before
-the entry's time plus the claim time limit may still be restored.
+older than that backup. So a claim entry is removed only when both are true: no
+backup that started before the entry's time plus the claim time limit may still
+be restored, and the event for its `event_id` is confirmed in both the store and
+the journal. Age alone never removes it, for example after a long store outage.
 
 Evidence required:
 

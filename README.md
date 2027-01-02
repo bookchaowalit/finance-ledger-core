@@ -40,6 +40,11 @@ The root repository separately exercises command-boundary readiness with
 product repository and uses an explicit isolated state database for hashed
 idempotency and redacted audit evidence only.
 
+No command may be hosted yet. The
+[command exposure gate](docs/gates/FIN-T5-command-exposure.md) is a proposed
+design that lists the auth, idempotency, audit and rollback evidence required
+first; none of it is implemented.
+
 ## Current status
 
 This is a product scaffold under the Book Dev boundary, hosted at

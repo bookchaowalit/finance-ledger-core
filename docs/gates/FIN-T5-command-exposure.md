@@ -148,7 +148,7 @@ Evidence required:
 | I2 | Same key and input sent in parallel to at least two workers | one record; all responses equal |
 | I3 | Same key, one amount changed | `IdempotencyConflict`; first record unchanged |
 | I4 | Same key from another principal and another tenant | independent records; nothing leaks |
-| I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds |
+| I5 | Process killed between claim and commit, then retried | no partial record; the retry succeeds; after the claim time limit the killed attempt has one `error` event with its `request_id` |
 | I6 | Store unavailable | refused; no response without a record |
 | I7 | Expired key reused; record compared after HMAC rotation | expired key refused; unexpired replay still works |
 | I8 | Key claimed under rules version N; then version N+1, which rejects that input, is deployed and the same request is sent; repeated with an N+1 that rejects only the key format | stored response returned, same bytes; changed input still conflicts; a new claim with that input or key format is rejected |
@@ -191,10 +191,21 @@ Writing rules:
   journal numbers its entries without gaps, so a missing entry is visible. A
   preview is returned only after the journal confirms the write.
 - **Claim entry.** Before the store transaction commits a claim, the journal
-  confirms an entry with `tenant_id`, `principal_id`, `command`, `key_hash` and
-  time. So no claim exists in the store without a journal entry. An entry whose
-  transaction then failed is harmless: in normal running the store decides, and
+  confirms an entry with `tenant_id`, `principal_id`, `command`, `key_hash`,
+  time, `request_id`, `event_id`, `adapter_version` and `kernel_version`. So no
+  claim exists in the store without a journal entry. An entry whose transaction
+  then failed does not block the key: in normal running the store decides, and
   the retry proceeds.
+- **Claim time limit.** The store refuses to commit a claim later than a fixed
+  limit after the time in its claim entry.
+- **Interrupted attempts.** The one event of an attempt that wrote a claim entry
+  uses that entry's `event_id`, whatever the outcome. Once the limit has passed,
+  and while the store and the journal are both up, a claim entry whose
+  `event_id` is in neither gets an event built from the entry, with outcome
+  `error` and reason code `interrupted`. It is written to both, and
+  `write_effects` and `ledger_mutation` are left empty. A process killed before
+  it wrote any claim entry or event returned nothing and claimed no key, but its
+  attempt has no event: this is a known audit gap.
 - **Journal high-water mark.** The latest confirmed sequence number is stored
   apart from both the journal and the main store, and it is updated before the
   store commits a claim and before a preview is returned. It shows when the end
@@ -252,14 +263,19 @@ restore, commands stay off until this is done:
    cannot be rebuilt, so that key is refused and the caller must use a new one.
 3. Expire restored records whose `expires_at` has passed, keeping their
    tombstones.
-4. Check that the journal has no gap since the backup and reaches the
+4. Check that the journal has no gap from one claim time limit before the
+   backup started and reaches the
    high-water mark, and that every claim entry has a record or a tombstone. If
    any check fails, or the mark is missing, commands stay off.
 
 This works because a claim is committed only after its journal entry and the
 high-water mark are confirmed. A claim that never returned a result may also
-become a tombstone; refusing it is the safe side. The journal must be
-kept longer than the oldest backup that may be restored.
+become a tombstone; refusing it is the safe side.
+
+**Journal retention** is counted from the backups, not from the age of the
+entry alone. A claim can commit after a backup starts even though its entry is
+older than that backup. So an entry is kept while any backup that started before
+the entry's time plus the claim time limit may still be restored.
 
 Evidence required:
 
@@ -270,7 +286,7 @@ Evidence required:
 | R3 | Store restored from backup | measured recovery time and lost range; every claimed key since the backup has a record or a tombstone before commands are enabled; they stay off in each of these cases: a middle journal entry removed, the last entry removed, the mark missing |
 | R4 | Finance data compared before and after R1-R3 and R6 | identical |
 | R5 | Someone other than the author follows the written runbook | completed, with dated output attached |
-| R6 | After R3, replay a key claimed after the backup, one that had already expired, and one whose claim was committed just before the store was lost and never returned a result | all refused; kernel not called; no new preview |
+| R6 | After R3, replay a key claimed after the backup, one that had already expired, one whose claim was committed just before the store was lost and never returned a result, and one whose claim entry is older than the backup but committed after it started, with journal retention run while that backup is still restorable | all refused; kernel not called; no new preview |
 
 ## 5. Owner approval
 
